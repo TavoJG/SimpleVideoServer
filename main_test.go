@@ -306,7 +306,7 @@ func TestInitDBRemovesLegacyPlaybackColumns(t *testing.T) {
 		"ALTER TABLE videos ADD COLUMN playback_position_seconds REAL DEFAULT 0",
 		"ALTER TABLE videos ADD COLUMN duration_seconds REAL DEFAULT 0",
 		"ALTER TABLE videos ADD COLUMN last_played_at TEXT",
-		"ALTER TABLE categories ADD COLUMN last_reproduced TEXT",
+		"UPDATE categories SET last_reproduced=123",
 		`INSERT INTO videos (path, root, relative_path, filename, title, tags, favorited, watch_later, created_at, playback_position_seconds) VALUES ('/demo.mp4', '/', 'demo.mp4', 'demo.mp4', 'Demo', 'tag', 1, 1, '2026-01-01', 42)`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
@@ -332,8 +332,8 @@ func TestInitDBRemovesLegacyPlaybackColumns(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('categories') WHERE name = 'last_reproduced'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 0 {
-		t.Fatal("legacy category column remains")
+	if count != 1 {
+		t.Fatal("category playback column missing")
 	}
 	item, err := (&server{db: db}).queryVideo(1)
 	if err != nil {

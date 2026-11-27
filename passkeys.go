@@ -504,7 +504,7 @@ func recoverOwnerAuth() error {
 		return err
 	}
 	defer lock.Close()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", reliableSQLiteDSN(path))
 	if err != nil {
 		return err
 	}

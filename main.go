@@ -55,6 +55,7 @@ type server struct {
 	categoryAliases  map[string]string
 	categoryAliasMu  sync.RWMutex
 	libraryMu        sync.Mutex
+	playbackReports  playbackReportLimiter
 }
 
 type video struct {
@@ -77,15 +78,16 @@ type video struct {
 }
 
 type categorySummary struct {
-	Tags        []string `json:"tags"`
-	Name        string   `json:"name"`
-	Count       int      `json:"count"`
-	ImageCount  int      `json:"image_count"`
-	VideoCount  int      `json:"video_count"`
-	DirectCount int      `json:"direct_count"`
-	Hidden      bool     `json:"hidden"`
-	Locked      bool     `json:"locked"`
-	Unlocked    bool     `json:"unlocked"`
+	LastReproduced *string  `json:"last_reproduced"`
+	Tags           []string `json:"tags"`
+	Name           string   `json:"name"`
+	Count          int      `json:"count"`
+	ImageCount     int      `json:"image_count"`
+	VideoCount     int      `json:"video_count"`
+	DirectCount    int      `json:"direct_count"`
+	Hidden         bool     `json:"hidden"`
+	Locked         bool     `json:"locked"`
+	Unlocked       bool     `json:"unlocked"`
 }
 
 type scanResponse struct {
@@ -161,7 +163,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer processLock.Close()
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", reliableSQLiteDSN(dbPath))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -236,6 +238,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/categories/lock", s.authRequired(http.HandlerFunc(s.lockCategory)))
 	mux.Handle("GET /api/videos", s.authRequired(http.HandlerFunc(s.listVideos)))
 	mux.Handle("POST /api/videos/bulk", s.authRequired(http.HandlerFunc(s.bulkVideos)))
+	mux.Handle("POST /api/category-suggestions/apply", s.authRequired(http.HandlerFunc(s.applyCategorySuggestions)))
 	mux.Handle("POST /api/categories/rename", s.authRequired(http.HandlerFunc(s.renameCategory)))
 	mux.Handle("POST /api/categories/move", s.authRequired(http.HandlerFunc(s.moveCategory)))
 	mux.Handle("POST /api/categories/delete", s.authRequired(http.HandlerFunc(s.deleteCategory)))
@@ -338,6 +341,9 @@ func initDatabase(db *sql.DB, migrating bool) error {
 	if err := ensureColumn(db, "categories", "tags", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
+	if err := migrateLastReproduced(db); err != nil {
+		return err
+	}
 	if migrating {
 		if err := ensureColumn(db, "videos", "subcategory", "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
@@ -356,8 +362,7 @@ func initDatabase(db *sql.DB, migrating bool) error {
 		return err
 	}
 	for table, columns := range map[string][]string{
-		"videos":     {"playback_position_seconds", "duration_seconds", "last_played_at", "tags"},
-		"categories": {"last_reproduced"},
+		"videos": {"playback_position_seconds", "duration_seconds", "last_played_at", "tags"},
 	} {
 		for _, column := range columns {
 			var exists int
@@ -521,18 +526,23 @@ func (s *server) queryCategories() ([]categorySummary, error) {
 			summaries[folder.category] = item
 		}
 	}
-	tagRows, err := s.db.Query("SELECT name,tags FROM categories")
+	tagRows, err := s.db.Query("SELECT name,tags,last_reproduced FROM categories")
 	if err != nil {
 		return nil, err
 	}
 	for tagRows.Next() {
 		var name, tags string
-		if err := tagRows.Scan(&name, &tags); err != nil {
+		var last sql.NullInt64
+		if err := tagRows.Scan(&name, &tags, &last); err != nil {
 			tagRows.Close()
 			return nil, err
 		}
 		if item := summaries[name]; item != nil {
 			item.Tags = splitTags(tags)
+			if last.Valid {
+				value := time.UnixMilli(last.Int64).UTC().Format(time.RFC3339Nano)
+				item.LastReproduced = &value
+			}
 		}
 	}
 	err = tagRows.Err()
@@ -789,7 +799,7 @@ func (s *server) listVideos(w http.ResponseWriter, r *http.Request) {
 func (s *server) videoItem(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/videos/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
-	if len(parts) == 0 || parts[0] == "" || len(parts) > 2 || (len(parts) == 2 && parts[1] != "delete" && parts[1] != "playback-check") {
+	if len(parts) == 0 || parts[0] == "" || len(parts) > 2 || (len(parts) == 2 && parts[1] != "delete" && parts[1] != "playback-check" && parts[1] != "played" && parts[1] != "playback-report") {
 		http.NotFound(w, r)
 		return
 	}
@@ -810,7 +820,14 @@ func (s *server) videoItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "Method not allowed.")
 			return
 		}
-		s.deleteVideo(w, r)
+		switch parts[1] {
+		case "played":
+			s.recordPlayed(w, r)
+		case "playback-report":
+			s.recordPlaybackReport(w, r)
+		case "delete":
+			s.deleteVideo(w, r)
+		}
 		return
 	}
 

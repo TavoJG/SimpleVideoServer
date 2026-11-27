@@ -106,7 +106,11 @@ From the main category page, **Shuffle all videos** starts playback across all u
 
 Enable **Shuffle videos** in the media-list toolbar to play videos from the current filtered view in random order, skipping images. Each video plays once per cycle before reshuffling; Previous retraces the current shuffle session. A single eligible video stops at its end. The shuffle preference is remembered in this browser, while the queue and history reset on reload or filter changes.
 
-Playback progress and history are no longer stored. On startup, existing databases have their legacy playback progress, duration, last-played, and category last-reproduced columns removed. Other media metadata is preserved.
+Category cards show **Last played** when a video actually starts playing, with alphabetical, most recently played, and least recently played ordering. Never-played categories appear last in most-recent order and first in least-recent order. Images and media requests do not count as playback.
+
+Playback reports use the device clock and are saved to an IndexedDB queue before delivery. Reports retry after connectivity or authentication recovers and survive page reloads for up to seven days. The page shows pending history and warns if browser storage is unavailable. Clearing browser storage can lose unacknowledged reports. The server acknowledges committed writes and prevents older or duplicate reports from moving a timestamp backward. Future device timestamps are clamped to server time.
+
+Playback position and duration are not stored. Startup preserves surviving category playback timestamps and converts legacy timestamps to epoch milliseconds; previously removed history cannot be recovered. Category renames preserve history, while queued reports for moved videos apply to their current category. SQLite uses a five-second busy timeout and full synchronous writes without changing journal mode.
 
 The media list shows thumbnails. Images use the image file directly. Videos use `ffmpeg` to generate cached JPEG thumbnails on first request. Set `VIDEO_THUMB_DIR` to choose the cache folder; it defaults to `thumbnails`.
 
@@ -130,6 +134,15 @@ You can also change a video's category from the web interface. Saving a new cate
 Category names can be renamed from the category controls. This renames the backing folder and updates active indexed media in that category. `Uncategorized` cannot be renamed because it represents files stored directly in `VIDEO_ROOT`.
 
 ## Library Management
+
+### Suggest categories from content
+
+Run `classifier/suggest_categories.py` to discover broad subject groups with
+your Ollama vision and text-embedding models. It analyzes Uncategorized media
+by default and exports a report without moving files. Review the report at
+`/category-suggestions`, edit category names, exclude mismatches, and move one
+approved group at a time. This dedicated page has no main-library link.
+See [setup, pilot commands, and review instructions](classifier/README.md#discover-suggested-categories).
 
 ### Find visually similar media
 
@@ -158,8 +171,8 @@ time offsets, and substantial edits can cause missed matches. Matches are pairs,
 not transitive groups. The script never deletes files or edits library metadata.
 
 To review candidates before deleting, generate a JSON report with the command
-above, open **Review duplicates** in the web viewer (the dedicated `/duplicates`
-page), and import the report.
+above, navigate directly to `/duplicates` in your browser, and import the report.
+The main library page does not include a duplicate-review link.
 Images and playable videos appear side by side with filenames, sizes, and links
 to open the original media. Each preview has a **Permanently delete this file**
 button that immediately deletes that one copy, with no batch selection or extra
@@ -323,6 +336,7 @@ The server uses Go's standard `net/http` router. If this grows beyond a small lo
 - `POST /api/videos/<id>/delete`
 - `DELETE /api/videos/<id>` (permanently deletes the file and record)
 - `POST /api/videos/bulk` with unique `ids` (maximum 1,000), `action`, and action parameters. Actions: `move` with explicit `category`; `favorited` or `watch_later` with boolean `value`; `delete` for permanent deletion. Returns `results` containing `id`, `success`, and `error` or updated `video`.
+- `POST /api/category-suggestions/apply` with destination `category` and up to 1,000 source `items` snapshots from a suggestion report. Rechecks access, source metadata and filesystem identity before each move; returns per-item results in the same format as bulk operations.
 - `POST /api/categories/rename` with `{ "from": "old", "to": "new" }`
 - `POST /api/categories/move` returns 410 because category nesting was removed.
 - `POST /api/categories/delete` with `{ "category": "name" }` permanently deletes indexed media and returns `deleted`, `results`, and `folder_retained`
@@ -342,3 +356,11 @@ visual media inside each category using a local or remote Ollama vision model.
 See [CLI setup and examples](classifier/README.md). It produces a report by
 default; `--apply` adds new tags to categories while preserving existing tags.
 It never assigns categories, moves files, or modifies media records.
+
+### Diagnosing playback failures
+
+The player sends an automatic diagnostic to the authenticated backend when media fails or when playback waits at least 10 seconds to start, seek, or resume buffering. Reports are sent in the background. An attempt ID groups events for the same player load, and **Retry** starts a new attempt.
+
+On a systemd installation, use `journalctl -u video-server -g playback_report` to find reports. Look for the UTC `timestamp`, `video_id`, `event`, and browser. If you use a reverse proxy, match the time and ID against requests to `/media/<video_id>` in its access log. Check the HTTP status, request `Range`, response `Content-Range`, and response timings if your proxy logs those fields. A `206` confirms a partial response for that request. Compare the range and timing with the reported symptom and with a video that plays normally.
+
+If a refresh fails before the frontend loads, or the iPhone loses its connection, the browser may be unable to submit a report. Check the server or proxy logs for the page, API, and media requests around that time.

@@ -14,7 +14,7 @@ import (
 
 func libraryFixture(t *testing.T) *server {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "library.db"))
+	db, err := sql.Open("sqlite", reliableSQLiteDSN(filepath.Join(t.TempDir(), "library.db")))
 	if err != nil {
 		t.Fatal(err)
 	}

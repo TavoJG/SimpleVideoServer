@@ -364,7 +364,7 @@ func runCategoryMigration(args []string, out io.Writer) error {
 	if *dry {
 		dsn = (&url.URL{Scheme: "file", Path: absoluteDB, RawQuery: "mode=ro"}).String()
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", reliableSQLiteDSN(dsn))
 	if err != nil {
 		return err
 	}

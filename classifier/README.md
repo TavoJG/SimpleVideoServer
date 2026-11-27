@@ -375,3 +375,127 @@ Database writes are transactional; the filesystem is never modified.
 Run tests with `python3 -m unittest discover -s classifier -p 'test_*.py'`.
 
 Tags are read and written as JSON arrays in SQLite, preserving comma-containing tags. Older comma-separated values remain readable.
+
+## Discover Suggested Categories
+
+`classify_media.py` still adds tags to existing categories. The separate
+`suggest_categories.py` script instead discovers broad subject groups across
+individual images and videos. It exports a JSON report for manual review at
+`/category-suggestions`. There is no link on the main library page, and inference
+never moves files or writes to the library database.
+
+### Install and Run a Pilot
+
+Use Python 3.10+ and FFmpeg/FFprobe on the media server. This new script needs
+NumPy and scikit-learn; the existing tagger still needs no Python packages:
+
+```sh
+python3 -m venv .venv-suggestions
+.venv-suggestions/bin/python -m pip install -r classifier/requirements-suggestions.txt
+```
+
+Install a vision model and a text-embedding model on the existing Ollama host.
+Specify their exact installed tags. Reuse `OLLAMA_URL`, optional `OLLAMA_TOKEN`,
+and `CLASSIFIER_MODEL` from the setup above. No images or descriptions are sent
+anywhere except the Ollama endpoint you configure.
+
+First scan the library in the web app. Avoid modifying or moving media during
+analysis. A pilot command is:
+
+```sh
+.venv-suggestions/bin/python classifier/suggest_categories.py \
+  --db /srv/video_server/videos.sqlite3 \
+  --model YOUR_VISION_MODEL:TAG \
+  --embedding-model YOUR_EMBEDDING_MODEL:TAG \
+  --ollama-url http://GPU_HOST:11434 \
+  --limit 50 \
+  --report /tmp/category-suggestions-pilot.json
+```
+
+Replace the model placeholders with installed model tags. The embedding model
+must support Ollama's `/api/embed`; the vision model must support `/api/chat`
+with images and structured JSON. Models must be installed before running; the
+script does not download them. Start with the pilot to evaluate group quality.
+Then omit `--limit` and use a new report filename for the full library.
+
+By default only non-missing **Uncategorized** media are analyzed. Use
+`--include-categorized` to propose reorganizing existing categories, and the
+separate `--include-protected` flag to allow analyzing protected categories.
+This opt-in can include private media in the report and checkpoint; protect
+these files like the library itself. `--root` defaults to `VIDEO_ROOT`, or the
+only active root in SQLite. Multiple roots require an explicit root. `VIDEO_DB`
+is supported as well.
+
+### How Groups Are Built
+
+The script extracts one image preview or five evenly spaced interior video
+frames (`--frames 1..8`, default 5). The vision model describes visible subjects,
+setting and activity without seeing filenames or category names. Ambiguous
+media remain ungrouped. It embeds these descriptions using the second model,
+normalizes the vectors, and runs complete-linkage clustering with cosine
+distance. Images and videos can share a group; audio is not analyzed.
+
+The default `--similarity 0.65` sets the minimum pair similarity within a group;
+`--min-group-size 3` leaves smaller groups ungrouped. Raise similarity for tighter
+groups or lower it for broader groups. Clustering grows quadratically in memory
+and computation, so use `--limit` for pilots and very large collections. The
+scores shown in the report measure similarity to a representative description,
+not calibrated confidence. Inaccurate visual descriptions can produce poor
+groups; review every proposed move.
+
+Up to five representative descriptions are sent back to the vision model to
+suggest a short English category name. Naming failures produce an editable
+`Suggested group N` fallback. Inference progress goes to stderr. Each request
+has `--timeout 300`, `--connect-timeout 10`, `--read-timeout 300`, and
+`--progress-interval 10` defaults in seconds. Extraction is also bounded by
+`--timeout`. Failed items are skipped, successful results are preserved, and
+any item/naming error produces exit status 1 with the report still available.
+Configuration/model-discovery errors abort before inference.
+
+Successful descriptions and embeddings are checkpointed automatically in
+`<database-path>.suggestions-checkpoint.sqlite3`, or a separate `--checkpoint`
+path. Rerun with the same configuration and a new report filename to resume;
+even a description whose embedding failed is reused. Cache keys include source
+snapshots, filesystem identity, sampling settings, endpoint, model names and
+installed model digests, and prompt version. Unchanged files need no repeated
+inference. Changing a model or file invalidates its cached evidence. Do not
+share or delete a checkpoint while the script is running. The report path must
+be new; existing reports are never overwritten. Tokens and embedding vectors
+are not exported in reports.
+
+### Review and Apply One Group
+
+Open `http://YOUR_SERVER:5000/category-suggestions` and sign in normally. Import
+the version-1 JSON report (up to 50 MB / 100,000 media entries). Search groups,
+review the paginated previews (12 media per page), and uncheck mismatches. All
+currently accessible, unchanged items in the opened group start selected.
+Edit the destination name or choose an existing unlocked category from the
+suggestions. **Skip group** moves to another group without moving any files.
+
+**Move selected files to category** immediately applies just that group's
+selection, in requests of at most 1,000 items. It creates a new category only
+when a move succeeds; it preserves titles, favorites and other metadata and
+suffixes filenames on collision. Successful items disappear from pending
+suggestions; excluded and failed items remain. Individual errors are shown for
+explicit retry. A network interruption can leave an uncertain result: refresh
+the library before retrying. Choices and the imported report live only in
+browser memory and reset on reload or leaving the page.
+
+The server validates source category/path, indexed size/mtime, filesystem device,
+inode, size, modification and change times under the library operation lock.
+Missing, replaced or changed media are refused, as are locked source/destination
+categories. Scan and regenerate stale reports; editing report paths does not
+bypass these checks. Review on the same media server/filesystem that generated
+the report. Duplicate membership across report groups is rejected on import.
+
+No library schema migration or managed inference worker is introduced. The
+new `POST /api/category-suggestions/apply` endpoint accepts `{category, items}`,
+where each item is the report's source `snapshot`, and returns per-item
+`{id, success, error?, video?}` results. File-identity integers are decimal strings
+to preserve nanosecond/inode precision through browser JSON.
+
+Run all classifier checks in the new environment:
+
+```sh
+.venv-suggestions/bin/python -m unittest discover -s classifier -p 'test_*.py'
+```

@@ -40,12 +40,14 @@ def sample_times(duration, frames=8):
     return [duration * (i + 1) / (count + 1) for i in range(count)]
 
 
-def previews(item, frames, timeout):
+def previews(item, frames, timeout, *, exact_frames=False):
     times = [None]
     if item["media_type"] == "video":
         duration = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", item["path"]], capture_output=True, check=True, timeout=timeout).stdout
         times = sample_times(float(duration), frames)
+        if exact_frames:
+            times = [float(duration) * (i + 1) / (frames + 1) for i in range(frames)]
     images = []
     for at in times:
         command = ["ffmpeg", "-v", "error", "-nostdin"]

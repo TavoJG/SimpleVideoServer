@@ -448,6 +448,21 @@ describe("folder browsing", () => {
     expect(wrapper.find('.playback-error').exists()).toBe(false);
   });
 
+  it('keeps the session and retry notice when a playback report fails', async () => {
+    await openApp('/category/Travel/media/4');
+    const player = wrapper.find('video');
+    Object.defineProperty(player.element, 'error', { value: { code: 3 } });
+    const defaultFetch = global.fetch.getMockImplementation();
+    global.fetch.mockImplementation((path, options) => path.endsWith('/playback-report')
+      ? Promise.resolve({ ok: false, status: 401 })
+      : defaultFetch(path, options));
+    await player.trigger('error');
+    await flushPromises();
+    expect(global.fetch).toHaveBeenCalledWith('/api/videos/4/playback-report', expect.objectContaining({ method: 'POST' }));
+    expect(wrapper.vm.authenticated).toBe(true);
+    expect(wrapper.find('.playback-error button').text()).toContain('Retry');
+  });
+
   it('shows a server compatibility warning and clears it when selecting another file', async () => {
     const router = await openApp('/category/Travel/media/4');
     vi.spyOn(wrapper.vm, 'api').mockResolvedValue({ status: 'warning', message: 'H.264 level is too low.' });
@@ -797,13 +812,48 @@ describe('dedicated duplicate page', () => {
     expect(router.currentRoute.value.name).toBe('categories');
     expect(wrapper.find('.sidebar').exists()).toBe(true);
   });
-  it('links from the library to the dedicated route', async () => {
-    const router = await openApp('/');
-    const link = wrapper.find('a[href="/duplicates"]');
-    expect(link.exists()).toBe(true);
-    await link.trigger('click');
+  it('does not show a duplicate-review link on the main page', async () => {
+    await openApp('/');
+    expect(wrapper.find('a[href="/duplicates"]').exists()).toBe(false);
+    expect(wrapper.find('.viewer').exists()).toBe(true);
+  });
+});
+
+describe('category playback history', () => {
+  it('records actual playback once per element and updates the category', async () => {
+    await openApp('/category/Travel/media/4');
+    const record = vi.spyOn(wrapper.vm._playbackHistory, 'record').mockResolvedValue();
+    expect(record).not.toHaveBeenCalled();
+    await wrapper.find('video').trigger('playing');
+    await wrapper.find('video').trigger('playing');
+    expect(record).toHaveBeenCalledExactlyOnceWith(4);
+  });
+  it('sorts played categories with explicit never-played ordering and restores route state', async () => {
+    await openApp('/?category_sort=recent');
+    wrapper.vm.categorySummariesData = [
+      { name: 'A', last_reproduced: null },
+      { name: 'B', last_reproduced: '2026-01-01T00:00:00Z' },
+      { name: 'C', last_reproduced: '2026-02-01T00:00:00Z' },
+    ];
     await flushPromises();
-    expect(router.currentRoute.value.name).toBe('duplicates');
+    expect(wrapper.vm.filteredCategorySummaries.map(c => c.name)).toEqual(['C', 'B', 'A']);
+    expect(wrapper.find('.category-alphabet').exists()).toBe(false);
+    await wrapper.vm.$router.push('/?category_sort=oldest'); await flushPromises();
+    expect(wrapper.vm.filteredCategorySummaries.map(c => c.name)).toEqual(['A', 'B', 'C']);
+    expect(wrapper.text()).toContain('Never played');
+  });
+});
+
+describe('category suggestions page', () => {
+  it('opens directly with no library sidebar or main-page link', async () => {
+    const router = await openApp('/category-suggestions');
+    expect(router.currentRoute.value.name).toBe('category-suggestions');
+    expect(wrapper.find('.category-suggestions').exists()).toBe(true);
+    expect(wrapper.find('.sidebar').exists()).toBe(false);
     expect(wrapper.find('.viewer').exists()).toBe(false);
+    await wrapper.find('.duplicate-page-content > a').trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.name).toBe('categories');
+    expect(wrapper.find('a[href="/category-suggestions"]').exists()).toBe(false);
   });
 });

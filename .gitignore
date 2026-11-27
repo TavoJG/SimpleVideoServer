@@ -1,4 +1,6 @@
 .venv/
+.venv-suggestions/
+*.suggestions-checkpoint.sqlite3*
 __pycache__/
 *.py[cod]
 videos.sqlite3

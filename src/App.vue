@@ -1,5 +1,5 @@
 <template>
-  <main class="app-shell" :class="{ 'compact-mode': compactMode, 'duplicate-page': $route.name === 'duplicates' }">
+  <main class="app-shell" :class="{ 'compact-mode': compactMode, 'duplicate-page': ['duplicates', 'category-suggestions'].includes($route.name) }">
     <div v-if="bannerMessage" class="status-banner" :class="bannerType">
       {{ bannerMessage }}
     </div>
@@ -23,13 +23,16 @@
       </div>
     </form>
 
-    <section v-else-if="$route.name === 'duplicates'" class="duplicate-page-content">
+    <section v-else-if="['duplicates', 'category-suggestions'].includes($route.name)" class="duplicate-page-content">
       <RouterLink :to="{ name: 'categories' }">← Back to library</RouterLink>
       <p v-if="loadingLibrary" role="status">Loading library…</p>
-      <DuplicateReview v-else :videos="videos" :api="api" @deleted="onDuplicateDeleted" />
+      <DuplicateReview v-else-if="$route.name === 'duplicates'" :videos="videos" :api="api" @deleted="onDuplicateDeleted" />
+      <CategorySuggestions v-else :videos="videos" :categories="categorySummariesData" :api="api" @moved="onSuggestionMoved" @finished="refreshSuggestionCategories" />
     </section>
     <template v-else>
       <aside class="sidebar">
+        <p v-if="historyPending" class="message" role="status">Playback history pending</p>
+        <p v-if="historyUnavailable" class="message" role="status">Playback history storage unavailable; pending reports may be lost when this page closes.</p>
         <section v-if="authEnabled" class="sidebar-section" aria-label="Account security">
           <button class="secondary-button" @click="toggleSecurity">Security settings</button>
           <button class="secondary-button" @click="logout">Sign out</button>
@@ -83,6 +86,11 @@
             <button class="secondary-button shuffle-all" type="button" :disabled="loadingLibrary || !accessibleLibraryVideos.length" aria-describedby="shuffle-all-help" @click="shuffleAllVideos">Shuffle all videos</button>
             <span id="shuffle-all-help" class="message">{{ accessibleLibraryVideos.length ? 'Play videos across unlocked categories.' : 'No unlocked videos available.' }}</span>
           </div>
+          <label v-if="showCategoryGrid" class="field-group">Category order
+            <select :value="categorySort" aria-label="Category order" @change="$router.push({ query: { ...$route.query, category_sort: $event.target.value === 'alphabetical' ? undefined : $event.target.value } })">
+              <option value="alphabetical">Alphabetical</option><option value="recent">Most recently played</option><option value="oldest">Least recently played</option>
+            </select>
+          </label>
           <details v-if="showCategoryGrid" class="category-tag-filters tag-filters">
             <summary>Filter categories by tags <span v-if="activeCategoryTags.length">({{ activeCategoryTags.length }})</span></summary>
             <label for="category-tag-match">Matching</label>
@@ -143,7 +151,7 @@
             </div>
             <p v-if="categoryUnlockMessage" role="alert">{{ categoryUnlockMessage }}</p>
           </details>
-          <nav ref="categoryAlphabet" class="category-alphabet" aria-label="Jump to categories by letter">
+          <nav v-if="categorySort === 'alphabetical'" ref="categoryAlphabet" class="category-alphabet" aria-label="Jump to categories by letter">
             <button v-for="letter in categoryLetters" :key="letter" type="button"
               :disabled="!categoryLetterTargets.has(letter)"
               :aria-label="letter === '#' ? 'Jump to other categories' : `Jump to ${letter} categories`"
@@ -164,6 +172,7 @@
                   <span v-else class="category-cover-placeholder">{{ category.locked && !category.unlocked ? 'Locked' : 'No preview' }}</span>
                 </span>
                 <span class="category-name">{{ category.name }}</span>
+                <span class="category-last-played" :title="category.last_reproduced ? new Date(category.last_reproduced).toLocaleString() : 'Never played'">{{ category.last_reproduced ? `Last played: ${new Date(category.last_reproduced).toLocaleString()}` : 'Never played' }}</span>
                 <span class="category-counts">{{ category.image_count || 0 }} {{ category.image_count === 1 ? 'image' : 'images' }} · {{ category.video_count || 0 }} {{ category.video_count === 1 ? 'video' : 'videos' }}</span>
                 <span v-if="!category.locked || category.unlocked" class="category-tag-badges"><span v-for="tag in category.tags || []" :key="tag.toLowerCase()" class="category-tag">{{ tag }}</span></span>
                 <span v-if="category.locked" class="lock-indicator">
@@ -335,7 +344,6 @@
       </aside>
 
       <section class="viewer">
-        <RouterLink class="secondary-button" :to="{ name: 'duplicates' }">Review duplicates</RouterLink>
         <div v-if="selected" class="player-layout" :class="{ 'has-playback-error': playbackError }">
           <div v-if="playbackError" class="playback-error" role="alert">
             <strong>Could not play {{ selected.title || selected.filename }}.</strong>
@@ -357,15 +365,24 @@
               v-if="selected.media_type === 'video'"
               ref="player"
               :key="selected.id"
+              :data-video-id="selected.id"
               class="player"
               :src="selected.stream_url"
               controls
               autoplay
               playsinline
               webkit-playsinline
-              @ended="playNextMedia"
+              @ended="observePlayback($event); playNextMedia()"
               @error="handlePlaybackError"
-              @playing="playbackError = ''"
+              @play="observePlayback"
+              @pause="observePlayback"
+              @seeking="observePlayback"
+              @seeked="observePlayback"
+              @waiting="observePlayback"
+              @canplay="observePlayback"
+              @stalled="observePlayback"
+              @emptied="observePlayback"
+              @playing="recordPlayback"
             ></video>
             <img
               v-else
@@ -592,12 +609,18 @@
 <script>
 import { usePasskey, passkeysSupported } from "./passkeys";
 import { createShuffle, nextShuffle } from "./shuffle";
+import { createPlaybackReports } from "./playbackReports";
+import { createPlaybackHistory } from "./playbackHistory";
 import DuplicateReview from './DuplicateReview.vue';
+import CategorySuggestions from './CategorySuggestions.vue';
 export default {
-  components: { DuplicateReview },
+  components: { DuplicateReview, CategorySuggestions },
   data() {
     return {
       playbackError: '',
+      historyPending: 0,
+      acknowledgedPlayback: {},
+      historyUnavailable: false,
       playbackCheck: null,
       checkingPlayback: false,
       shuffleEnabled: (() => { try { return localStorage.getItem('video-library-shuffle') === 'true'; } catch { return false; } })(),
@@ -674,6 +697,7 @@ export default {
     };
   },
   computed: {
+    categorySort() { return ["recent", "oldest"].includes(this.$route.query.category_sort) ? this.$route.query.category_sort : "alphabetical"; },
     isBrowseView() { return ['browse', 'browse-media'].includes(this.$route.name); },
     allVisibleSelected() { return this.filteredVideos.length > 0 && this.filteredVideos.every(video => this.selectedIds.includes(video.id)); },
     selectionContext() {
@@ -684,6 +708,7 @@ export default {
       return this.categoryTagsDialog || this.powerDialog || this.pendingDelete || this.pendingRenameCategory || this.pendingDeleteCategory;
     },
     browserTitle() {
+      if (this.authenticated && this.$route.name === 'category-suggestions') return 'Suggest categories - Video Library';
       if (!this.authenticated || this.showCategoryGrid) return "Video Library";
       const label = this.canViewSelectedCategory && this.selected && !this.selected.missing
         ? this.selected.title : this.selectedCategoryLabel;
@@ -762,9 +787,15 @@ export default {
         const tags = new Set((category.tags || []).map(tag => tag.toLowerCase()));
         const matches = this.activeCategoryTags.map(tag => tags.has(tag.toLowerCase()));
         return this.categoryTagMatch === 'any' ? matches.some(Boolean) : matches.every(Boolean);
-      }).sort((a, b) => this.categoryLetter(a.name) === '#' && this.categoryLetter(b.name) !== '#' ? 1
+      }).sort((a, b) => {
+        if (this.categorySort !== 'alphabetical') {
+          const difference = (Date.parse(a.last_reproduced) || 0) - (Date.parse(b.last_reproduced) || 0);
+          if (difference) return this.categorySort === 'recent' ? -difference : difference;
+          return a.name.localeCompare(b.name, 'en', { sensitivity: 'base', numeric: true });
+        }
+        return this.categoryLetter(a.name) === '#' && this.categoryLetter(b.name) !== '#' ? 1
         : this.categoryLetter(b.name) === '#' && this.categoryLetter(a.name) !== '#' ? -1
-        : a.name.trimStart().localeCompare(b.name.trimStart(), 'en', { sensitivity: 'base', numeric: true }));
+        : a.name.trimStart().localeCompare(b.name.trimStart(), 'en', { sensitivity: 'base', numeric: true }); });
     },
     categoryLetters() { return [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '#']; },
     categoryLetterTargets() {
@@ -841,7 +872,7 @@ export default {
     },
   },
   watch: {
-    'selected.id'() { this.playbackError = ''; this.playbackCheck = null; this.checkingPlayback = false; },
+    'selected.id'() { this._playbackReports?.reset(); this.playbackError = ''; this.playbackCheck = null; this.checkingPlayback = false; },
     selectedCategory() { this.clearPrivacy(); this.categoryPassword = ""; },
     videos: { deep: true, handler() { this.syncCategoryCovers(); } },
     categorySummariesData: { deep: true, handler() { this.syncCategoryCovers(); } },
@@ -898,14 +929,38 @@ export default {
     },
   },
   async mounted() {
+    this._playbackReports = createPlaybackReports(player => player === this.$refs.player &&
+      this.selected?.media_type === 'video' && Number(player.dataset.videoId) === this.selected.id);
+    this._playbackHistory = createPlaybackHistory({
+      onStatus: ({ pending, unavailable }) => { this.historyPending = pending; this.historyUnavailable = unavailable; },
+      onSaved: ({ category, last_reproduced }) => {
+        const known = this.acknowledgedPlayback[category];
+        if (!known || Date.parse(last_reproduced) > Date.parse(known)) this.acknowledgedPlayback[category] = last_reproduced;
+        const item = this.categorySummariesData.find(item => item.name === category);
+        if (item && (!item.last_reproduced || Date.parse(last_reproduced) > Date.parse(item.last_reproduced))) item.last_reproduced = last_reproduced;
+      },
+    });
     window.addEventListener("keydown", this.handleKeydown);
     await this.checkAuth();
   },
   beforeUnmount() {
+    this._playbackReports?.reset();
+    this._playbackHistory?.stop();
     window.removeEventListener("keydown", this.handleKeydown);
     clearTimeout(this.bannerTimer);
   },
   methods: {
+    observePlayback(event) {
+      this._playbackReports?.observe(event);
+    },
+    recordPlayback(event) {
+      this.observePlayback(event);
+      this.playbackError = '';
+      const element = event.target;
+      if (element.dataset.historyRecorded || this.selected?.media_type !== 'video' || Number(element.dataset.videoId) !== this.selected.id) return;
+      element.dataset.historyRecorded = 'true';
+      void this._playbackHistory?.record(this.selected.id);
+    },
     categoryLetter(name) {
       const first = name.trimStart().normalize('NFD').replace(/\p{M}/gu, '').charAt(0).toUpperCase();
       return /^[A-Z]$/.test(first) ? first : '#';
@@ -1078,7 +1133,7 @@ export default {
       if (this.retryPayload) await this.runBulk({ ...this.retryPayload, ids: this.powerFailures.map(item => item.id) });
     },
     handleKeydown(event) {
-      if (this.$route.name === 'duplicates') return;
+      if (['duplicates', 'category-suggestions'].includes(this.$route.name)) return;
       if (this.activeDialog) {
         if (event.key === "Escape") {
           event.preventDefault();
@@ -1118,6 +1173,13 @@ export default {
       this.videos = this.videos.filter(item => item.id !== id);
       this.selectedIds = this.selectedIds.filter(value => value !== id);
       if (this.selected?.id === id) this.selected = null;
+      this.loadCategories().catch(error => this.showBanner(error.message, 'error'));
+    },
+    onSuggestionMoved(video) {
+      this.videos = this.videos.map(item => item.id === video.id ? video : item);
+      this.selectedIds = this.selectedIds.filter(id => id !== video.id);
+    },
+    refreshSuggestionCategories() {
       this.loadCategories().catch(error => this.showBanner(error.message, 'error'));
     },
     async api(path, options = {}) {
@@ -1252,10 +1314,15 @@ export default {
       if (!Array.isArray(this.videos)) this.videos = [];
     },
     async loadCategories() {
-      this.categorySummariesData = await this.api("/api/categories");
-      if (!Array.isArray(this.categorySummariesData)) this.categorySummariesData = [];
+      const categories = await this.api("/api/categories");
+      this.categorySummariesData = (Array.isArray(categories) ? categories : []).map(category => {
+        const known = this.acknowledgedPlayback[category.name];
+        if (known && (!category.last_reproduced || Date.parse(known) > Date.parse(category.last_reproduced))) return { ...category, last_reproduced: known };
+        return category;
+      });
     },
     async loadLibrary() {
+      this._playbackHistory?.resume();
       this.loadingLibrary = true;
       try {
         await Promise.all([this.loadCategories(), this.loadVideos(), this.loadCategoryMappings()]);
@@ -1266,7 +1333,7 @@ export default {
     },
     syncRouteState() {
       if (!this.authenticated) return;
-      if (this.$route.name === 'duplicates') { this.selected = null; return; }
+      if (['duplicates', 'category-suggestions'].includes(this.$route.name)) { this.selected = null; return; }
       this.mediaFilter = this.normalizeMediaFilter(this.$route.query.type);
       this.sortMode = this.normalizeSortMode(this.$route.query.sort);
       this.viewMode = this.normalizeViewMode(this.$route.query.view);
@@ -1426,6 +1493,7 @@ export default {
     },
     handlePlaybackError(event) {
       if (event.target !== this.$refs.player) return;
+      this.observePlayback(event);
       const reasons = {
         1: 'Playback was interrupted. Try loading the video again.',
         2: 'A network error stopped the video from loading. Check your connection and try again.',
@@ -1435,6 +1503,7 @@ export default {
       this.playbackError = reasons[event.target.error?.code] || 'The browser could not play this video. The file may be unavailable or unsupported. Try again.';
     },
     retryPlayback() {
+      this._playbackReports?.reset();
       this.playbackError = '';
       this.$refs.player?.load();
     },
